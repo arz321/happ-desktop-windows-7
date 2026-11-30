@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Inject additional embedded files into this Happ Inno Setup 6.7.0 installer.
 
-This is a deliberately narrow patcher for the Happ 4.7.2(636) Inno Setup 6.7.0
+This is a deliberately narrow patcher for the Happ releases using the supported Inno Setup 6.7.0 IFPS layout Inno Setup 6.7.0
 layout. It optionally embeds DLL files from an adjacent dll/ folder (if present),
 embeds the adjacent pinned VxKex installer, and adds waited [Run] entries.
 It does not use ISCC.
@@ -228,31 +228,59 @@ def find_icon_table_start(block1: bytes, expected_icons: int) -> int:
 
 
 def find_file_entry_template(block1: bytes) -> bytes:
-    """Get a normal embedded DLL record tail from the original Happ file table."""
-    dest = "{app}\\avcodec-61.dll".encode("utf-16-le")
+    """Find a valid existing file-entry tail without depending on a DLL filename.
+
+    Happ releases can change their bundled DLL set and file ordering. We scan
+    length-prefixed {app}\\... destinations, validate the twelve following
+    optional strings and select the entry whose location index is zero
+    (stored as 256 in this Inno Setup 6.7.0 record layout).
+    """
+    prefix = "{app}\\"
+    needle = prefix.encode("utf-16-le")
     pos = 0
-    matches = []
+    candidates: list[tuple[int, str, bytes]] = []
+
     while True:
-        pos = block1.find(dest, pos)
+        pos = block1.find(needle, pos)
         if pos < 0:
             break
-        if pos >= 8 and u32(block1, pos - 4) == len(dest) and u32(block1, pos - 8) == 0:
-            entry_start = pos - 8
-            p = pos + len(dest)
-            valid = True
-            for _ in range(FILE_ENTRY_EXTRA_STRINGS):
-                if p + 4 > len(block1) or u32(block1, p) != 0:
-                    valid = False
-                    break
-                p += 4
-            if valid and p + FILE_ENTRY_TAIL_SIZE <= len(block1):
-                tail = block1[p:p + FILE_ENTRY_TAIL_SIZE]
-                if u32(tail, FILE_ENTRY_LOCATION_OFFSET) == 256:
-                    matches.append(tail)
-        pos += 1
-    if len(matches) != 1:
-        raise PatchError(f"Expected one embedded DLL template record, found {len(matches)}")
-    return matches[0]
+
+        if pos >= 8:
+            name_size = u32(block1, pos - 4)
+            entry_flags = u32(block1, pos - 8)
+
+            if (entry_flags == 0 and 0 < name_size <= 8192 and
+                    name_size % 2 == 0 and pos + name_size <= len(block1)):
+                try:
+                    destination = block1[pos:pos + name_size].decode("utf-16-le", "strict")
+                except UnicodeDecodeError:
+                    destination = ""
+
+                p = pos + name_size
+                valid = bool(destination.startswith(prefix))
+                if valid:
+                    for _ in range(FILE_ENTRY_EXTRA_STRINGS):
+                        if p + 4 > len(block1) or u32(block1, p) != 0:
+                            valid = False
+                            break
+                        p += 4
+
+                if valid and p + FILE_ENTRY_TAIL_SIZE <= len(block1):
+                    tail = block1[p:p + FILE_ENTRY_TAIL_SIZE]
+                    location_value = u32(tail, FILE_ENTRY_LOCATION_OFFSET)
+                    if location_value == 256:
+                        candidates.append((pos - 8, destination, tail))
+
+        pos += 2
+
+    if len(candidates) != 1:
+        names = ", ".join(item[1] for item in candidates[:5])
+        raise PatchError(
+            "Expected one valid generic file-entry template with location index 0, "
+            f"found {len(candidates)}" + (f": {names}" if names else "")
+        )
+
+    return candidates[0][2]
 
 
 def build_file_entry(destination: str, location_index: int, template_tail: bytes) -> bytes:
@@ -450,30 +478,72 @@ def verify_run_entry(record: bytes, expected_strings: list[str],
 
 
 def patch_compiledcode_windows_version(block1: bytearray) -> tuple[int, int]:
-    """Change Happ's minimum Windows check from Win10 build 15063 to Win7 build 7600.
+    """Patch the compiled Windows-version checks by byte signatures, not fixed offsets.
 
-    Offsets are relative to the IFPS magic at the beginning of CompiledCode.bin.
-    The two target DWORDs were confirmed against the paired Inno Setup 6.7.0
-    control installers and the user's hex comparison.
+    Inno Setup compiler output can move the IFPS records between Happ releases.
+    We locate the two minimum-version DWORDs and the minimum-build DWORD by
+    their surrounding IFPS record signatures, validate their current values,
+    and then patch them. The operation is idempotent.
     """
     ifps = block1.find(b"IFPS")
     if ifps < 0 or block1.find(b"IFPS", ifps + 1) >= 0:
         raise PatchError("Expected exactly one IFPS CompiledCode block in Setup header")
-    fields = ((0x15F1B, bytes.fromhex("0A 00 00 00"), bytes.fromhex("06 00 00 00")),
-              (0x15F6B, bytes.fromhex("D7 3A 00 00"), bytes.fromhex("B0 1D 00 00")))
-    changed = 0
-    for rel, old, new in fields:
-        pos = ifps + rel
-        actual = bytes(block1[pos:pos + 4])
-        if actual == old:
-            block1[pos:pos + 4] = new
-            changed += 1
-        elif actual == new:
-            pass  # idempotent: already patched
-        else:
+
+    version_signature = bytes.fromhex(
+        "00 60 02 01 00 00 60 00 00 00 00 01 0B 00 00 00"
+    )
+    build_signature = bytes.fromhex(
+        "00 60 02 01 00 00 60 02 00 00 00 01 0B 00 00 00"
+    )
+    old_version = struct.pack("<I", 10)
+    new_version = struct.pack("<I", 6)
+    old_build = struct.pack("<I", 15063)
+    new_build = struct.pack("<I", 7600)
+
+    def find_fields(signature: bytes, label: str, expected_count: int):
+        hits = []
+        pos = ifps
+        while True:
+            pos = block1.find(signature, pos)
+            if pos < 0:
+                break
+            field_pos = pos + len(signature)
+            if field_pos + 4 > len(block1):
+                raise PatchError(f"Truncated {label} field in IFPS block")
+            hits.append(field_pos)
+            pos = field_pos + 4
+        if len(hits) != expected_count:
             raise PatchError(
-                f"Unexpected CompiledCode version field at IFPS+0x{rel:X}: {actual.hex(' ')}"
+                f"Expected {expected_count} {label} signature(s), found {len(hits)}"
             )
+        return hits
+
+    version_positions = find_fields(version_signature, "minimum Windows version", 2)
+    build_positions = find_fields(build_signature, "minimum Windows build", 1)
+
+    changed = 0
+    for pos in version_positions:
+        actual = bytes(block1[pos:pos + 4])
+        if actual == old_version:
+            block1[pos:pos + 4] = new_version
+            changed += 1
+        elif actual != new_version:
+            raise PatchError(
+                f"Unexpected minimum Windows version at IFPS+0x{pos - ifps:X}: "
+                f"{actual.hex(' ')}"
+            )
+
+    for pos in build_positions:
+        actual = bytes(block1[pos:pos + 4])
+        if actual == old_build:
+            block1[pos:pos + 4] = new_build
+            changed += 1
+        elif actual != new_build:
+            raise PatchError(
+                f"Unexpected minimum Windows build at IFPS+0x{pos - ifps:X}: "
+                f"{actual.hex(' ')}"
+            )
+
     return ifps, changed
 
 
@@ -766,7 +836,7 @@ def inject(input_exe: Path, file_paths: list[Path], output_exe: Path, kex_setup:
     os.replace(tmp, output_exe)
 
     print(f"[+] Input: {input_exe}")
-    print(f"[+] CompiledCode: Windows version check patched to Windows 7 (IFPS+0x15F1B=6, IFPS+0x15F6B=7600); fields changed: {compiled_fields_changed}")
+    print(f"[+] CompiledCode: signature-based Windows 7 patch applied; IFPS offset: 0x{compiled_ifps_offset:X}; fields changed: {compiled_fields_changed}")
     print(f"[+] Added files: {len(new_payloads)}")
     for dest, data, start, compressed_size in new_payloads:
         print(f"    {dest}: {len(data):,} bytes, chunk offset {start:,}, compressed {compressed_size:,} bytes")
